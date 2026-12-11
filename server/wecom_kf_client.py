@@ -104,6 +104,18 @@ class WeComKfClient:
         except Exception as exc:
             logger.debug("ensure_bot_service_state skipped: %s", exc)
 
+    async def send_welcome_on_event(self, welcome_code: str, text: str) -> dict[str, Any]:
+        """Reply to `enter_session` event using `welcome_code` (valid within 20s of scan)."""
+        payload = {
+            "code": welcome_code,
+            "msgtype": "text",
+            "text": {"content": text[:2000]},
+        }
+        data = await self._post_json("/cgi-bin/kf/send_msg_on_event", payload)
+        if data.get("errcode", 0) != 0:
+            logger.debug("kf/send_msg_on_event skipped: %s", data)
+        return data
+
     async def send_text_reply(self, open_kfid: str, external_userid: str, text: str) -> dict[str, Any]:
         await self.ensure_bot_service_state(open_kfid, external_userid)
         payload = {

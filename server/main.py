@@ -177,15 +177,15 @@ class RelayRuntime:
                         logger.warning("Blocked unauthorized external_userid=%s", ext_uid)
                         continue
 
-                    # Welcome prompt on enter_session event
+                    # Welcome prompt on enter_session event (requires welcome_code via send_msg_on_event)
                     if origin == 4 and msg.get("msgtype") == "event":
                         ev = msg.get("event") or {}
-                        if ev.get("event_type") == "enter_session" and ev.get("external_userid"):
-                            welcome_uid = str(ev["external_userid"])
+                        welcome_code = str(ev.get("welcome_code") or "")
+                        welcome_uid = str(ev.get("external_userid") or "")
+                        if ev.get("event_type") == "enter_session" and welcome_code:
                             if not self.settings.allowed_external_userids or welcome_uid in self.settings.allowed_external_userids:
-                                await self.kf_client.send_text_reply(
-                                    open_kfid,
-                                    welcome_uid,
+                                await self.kf_client.send_welcome_on_event(
+                                    welcome_code,
                                     "👋 测试demo 投喂桥已就绪！\n把同事聊天记录「合并转发」到这里，对 AI 说「看微信」即可直接注入当前对话（发送 /help 查看快捷命令）。",
                                 )
                         continue
