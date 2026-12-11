@@ -15,7 +15,7 @@ logger = logging.getLogger("fuckwx.wecom_kf")
 
 class WeComKfClient:
     def __init__(self, corp_id: str, secret: str, api_base: str = "https://qyapi.weixin.qq.com") -> None:
-        self.corp_id = corp_id
+        self.corp_id = corp_id.split(",")[0].strip()
         self.secret = secret
         self.api_base = api_base.rstrip("/")
         self._access_token: str = ""
@@ -125,7 +125,10 @@ class WeComKfClient:
             "text": {"content": text[:2000]},
         }
         data = await self._post_json("/cgi-bin/kf/send_msg", payload)
-        if data.get("errcode", 0) != 0:
+        if data.get("errcode", 0) == 95003:
+            # Unverified personal WeCom orgs allow full inbound sync_msg/media, with 0 outbound reply quota
+            logger.debug("kf/send_msg outbound quota 0 on unverified org (inbound unaffected)")
+        elif data.get("errcode", 0) != 0:
             logger.warning("kf/send_msg warning: %s", data)
         return data
 

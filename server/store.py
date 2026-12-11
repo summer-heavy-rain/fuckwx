@@ -177,6 +177,14 @@ class InboxStore:
             row = conn.execute("SELECT * FROM batches WHERE id = ?", (batch_id,)).fetchone()
             return self._row_to_dict(row), False
 
+    def delete_batch_by_id(self, batch_id: int) -> dict[str, Any] | None:
+        with self._connect() as conn:
+            row = conn.execute("SELECT * FROM batches WHERE id = ?", (batch_id,)).fetchone()
+            if not row:
+                return None
+            conn.execute("DELETE FROM batches WHERE id = ?", (batch_id,))
+            return self._row_to_dict(row)
+
     def drop_latest_batch(self, external_userid: str) -> dict[str, Any] | None:
         with self._connect() as conn:
             row = conn.execute(

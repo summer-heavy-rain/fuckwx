@@ -1,12 +1,14 @@
 #!/usr/bin/env python3
 """
-Zero-dependency stdio MCP Server for `fuckwx`.
-Works out-of-the-box in Antigravity, Claude Code, Cursor, Codex, and ZCode.
+Stdio MCP Server for `fuckwx` with transparent local X25519+AES-256-GCM decryption
+and Ed25519-signed batch deletion.
 
-Environment variables (or ~/.fuckwx/config.json fallback):
-  FUCKWX_SERVER_URL   e.g. https://api.union-youlian.com/im-bridge
-  FUCKWX_API_TOKEN    Bearer token matching server BRIDGE_API_TOKEN
-  FUCKWX_MEDIA_DIR    Optional local cache folder (default: ~/.fuckwx/media)
+Reads `~/.fuckwx/config.json`:
+  {
+    "server_url": "https://api.union-youlian.com/im-bridge",
+    "api_token": "...",
+    "master_private_key": "..."
+  }
 """
 
 from __future__ import annotations
@@ -14,6 +16,7 @@ from __future__ import annotations
 import json
 import os
 import sys
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -21,10 +24,16 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
+REPO_ROOT = Path(__file__).resolve().parent.parent
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+
+from server.crypto_seal import TEXT_PREFIX, sign_action, unseal_bytes, unseal_text
+
 CST = timezone(timedelta(hours=8))
 
 
-def _load_client_config() -> tuple[str, str, Path]:
+def _load_client_config() -> tuple[str, str, str, Path]:
     cfg_file = Path.home() / ".fuckwx" / "config.json"
     file_cfg: dict[str, Any] = {}
     if cfg_file.is_file():
@@ -43,27 +52,64 @@ def _load_client_config() -> tuple[str, str, Path]:
         or file_cfg.get("api_token")
         or ""
     ).strip()
+    master_priv = (
+        os.getenv("FUCKWX_MASTER_PRIVATE_KEY")
+        or file_cfg.get("master_private_key")
+        or ""
+    ).strip()
     media_dir = Path(
         os.getenv("FUCKWX_MEDIA_DIR")
         or file_cfg.get("media_dir")
         or (Path.home() / ".fuckwx" / "media")
     ).resolve()
     media_dir.mkdir(parents=True, exist_ok=True)
-    return server_url, api_token, media_dir
+    return server_url, api_token, master_priv, media_dir
+
+
+def _decrypt_multi_chunk_text(raw_text: str, master_priv: str) -> str:
+    if TEXT_PREFIX not in raw_text:
+        return raw_text
+    decrypted_parts: list[str] = []
+    for block in raw_text.splitlines():
+        s = block.strip()
+        if not s:
+            continue
+        if s.startswith(TEXT_PREFIX):
+            decrypted_parts.append(unseal_text(s, master_priv))
+        else:
+            decrypted_parts.append(s)
+    return "\n\n".join(decrypted_parts)
+
+
+def _decrypt_senders(raw_senders: list[str], master_priv: str) -> list[str]:
+    out: list[str] = []
+    for item in raw_senders:
+        val = unseal_text(str(item), master_priv) if str(item).startswith(TEXT_PREFIX) else str(item)
+        if val and val not in out:
+            out.append(val)
+    return out
 
 
 class BridgeClient:
     def __init__(self) -> None:
-        self.server_url, self.api_token, self.media_dir = _load_client_config()
+        self.server_url, self.api_token, self.master_priv, self.media_dir = _load_client_config()
 
-    def _request_json(self, method: str, path: str, timeout: float = 20.0) -> dict[str, Any]:
-        self.server_url, self.api_token, self.media_dir = _load_client_config()
+    def _request_json(
+        self,
+        method: str,
+        path: str,
+        timeout: float = 20.0,
+        extra_headers: dict[str, str] | None = None,
+    ) -> dict[str, Any]:
+        self.server_url, self.api_token, self.master_priv, self.media_dir = _load_client_config()
         url = f"{self.server_url}{path}"
         req = urllib.request.Request(url, method=method)
         req.add_header("Accept", "application/json")
-        req.add_header("User-Agent", "fuckwx-mcp/0.1.0")
+        req.add_header("User-Agent", "fuckwx-mcp/0.2.0")
         if self.api_token:
             req.add_header("Authorization", f"Bearer {self.api_token}")
+        for hk, hv in (extra_headers or {}).items():
+            req.add_header(hk, hv)
         try:
             with urllib.request.urlopen(req, timeout=timeout) as resp:
                 raw = resp.read().decode("utf-8")
@@ -82,20 +128,23 @@ class BridgeClient:
 
         url = f"{self.server_url}/api/media/{urllib.parse.quote(safe_name)}"
         req = urllib.request.Request(url, method="GET")
-        req.add_header("User-Agent", "fuckwx-mcp/0.1.0")
+        req.add_header("User-Agent", "fuckwx-mcp/0.2.0")
         if self.api_token:
             req.add_header("Authorization", f"Bearer {self.api_token}")
         try:
             with urllib.request.urlopen(req, timeout=30.0) as resp:
-                local_path.write_bytes(resp.read())
+                blob = resp.read()
+                plain_bytes = unseal_bytes(blob, self.master_priv) if self.master_priv else blob
+                local_path.write_bytes(plain_bytes)
                 return local_path
         except Exception:
             return None
 
     def format_batch(self, batch: dict[str, Any]) -> str:
         created = datetime.fromtimestamp(float(batch.get("created_at", 0)), tz=CST).strftime("%Y-%m-%d %H:%M:%S")
-        senders = "、".join(batch.get("senders") or []) or "微信转发"
-        md = str(batch.get("markdown") or "")
+        senders_list = _decrypt_senders(batch.get("senders") or [], self.master_priv)
+        senders = "、".join(senders_list) or "微信转发"
+        md = _decrypt_multi_chunk_text(str(batch.get("markdown") or ""), self.master_priv)
 
         local_attachments: list[str] = []
         for m in batch.get("media_files") or []:
@@ -109,12 +158,12 @@ class BridgeClient:
                 local_attachments.append(f"  - [{m.get('kind', 'file')}] {posix_path}")
 
         header = (
-            f"=== 微信投喂批次 {batch.get('code')} ===\n"
+            f"=== 微信投喂批次 {batch.get('code')} (🔒本机私钥已解密) ===\n"
             f"时间: {created} | 参与者: {senders} | 消息数: {batch.get('message_count')} | 图片数: {batch.get('image_count')}\n"
         )
         body = f"{header}\n{md}"
         if local_attachments:
-            body += "\n\n📎 已同步到本地的附件/截图（可直接用 read_file 查看）：\n" + "\n".join(local_attachments)
+            body += "\n\n📎 已解密同步到本地的附件/截图（可直接用 read_file 查看）：\n" + "\n".join(local_attachments)
         return body
 
     def pull_unread(self, limit: int = 10) -> str:
@@ -126,7 +175,7 @@ class BridgeClient:
                 return "📭 当前微信投喂箱为空（尚未收到任何转发记录）。"
             hint_lines = ["📭 当前没有新的【未读】微信转发。最近已读批次如下（如需重读可调用 wx_get_batch）："]
             for b in recent:
-                who = "、".join((b.get("senders") or [])[:3]) or "补充消息"
+                who = "、".join(_decrypt_senders(b.get("senders") or [], self.master_priv)[:3]) or "补充消息"
                 hint_lines.append(f"- {b['code']}: {b['message_count']}条消息 / {b['image_count']}张图 ({who})")
             return "\n".join(hint_lines)
 
@@ -152,7 +201,7 @@ class BridgeClient:
         for b in batches:
             status = "🟢未读" if not b.get("is_read") else "⚪已读"
             ts = datetime.fromtimestamp(float(b.get("created_at", 0)), tz=CST).strftime("%m-%d %H:%M")
-            who = "、".join((b.get("senders") or [])[:3]) or "补充消息"
+            who = "、".join(_decrypt_senders(b.get("senders") or [], self.master_priv)[:3]) or "补充消息"
             lines.append(f"- {b['code']} [{status}] ({ts}) {b['message_count']}条对话 / {b['image_count']}张图 — {who}")
         return "\n".join(lines)
 
@@ -164,14 +213,29 @@ class BridgeClient:
             return f"⏳ 等待 {clamped} 秒内未收到新的微信转发。"
         return "\n\n".join(self.format_batch(b) for b in batches)
 
+    def delete_batch(self, batch_ref: str) -> str:
+        self.server_url, self.api_token, self.master_priv, self.media_dir = _load_client_config()
+        cleaned = str(batch_ref).strip().lstrip("#")
+        if not cleaned.isdigit():
+            raise ValueError("batch_ref 必须是数字或 #编号")
+        batch_id = int(cleaned)
+        headers: dict[str, str] = {}
+        if self.master_priv:
+            ts = str(int(time.time()))
+            sig = sign_action(f"DELETE:{batch_id}:{ts}", self.master_priv)
+            headers["X-Owner-Timestamp"] = ts
+            headers["X-Owner-Signature"] = sig
+        res = self._request_json("DELETE", f"/api/batches/{batch_id}", extra_headers=headers)
+        return f"🗑️ 已凭本机私钥签名删除云端批次 {res.get('deleted')}（同步清理云端加密附件 {res.get('removed_media_files')} 个）。"
+
 
 TOOLS_SCHEMA: list[dict[str, Any]] = [
     {
         "name": "wx_pull_unread",
         "description": (
-            "拉取用户在微信（测试demo投喂箱）最新合并转发或发送的所有【未读】聊天记录与报错截图。"
+            "拉取用户在微信投喂箱最新合并转发或发送的所有【未读】聊天记录与报错截图（本机私钥自动解密）。"
             "当用户说「看微信」「拉一下微信记录」「看看我刚转的对话」时优先调用此工具。"
-            "返回格式化对话与已自动下载到本机的图片路径（可直接用 read_file 查看截图）。"
+            "返回格式化对话与已解密下载到本机的图片路径（可直接用 read_file 查看截图）。"
         ),
         "inputSchema": {
             "type": "object",
@@ -186,7 +250,7 @@ TOOLS_SCHEMA: list[dict[str, Any]] = [
     },
     {
         "name": "wx_get_batch",
-        "description": "按微信回执编号（例如 '#001' 或 '1'）精准获取指定批次的微信转发聊天记录与本地图片路径（支持重读已读批次）。",
+        "description": "按微信回执编号（例如 '#001' 或 '1'）精准获取并用本机私钥解密指定批次的聊天记录与本地图片路径。",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -224,7 +288,7 @@ TOOLS_SCHEMA: list[dict[str, Any]] = [
     },
     {
         "name": "wx_wait_next",
-        "description": "阻塞挂起等待用户在微信上的下一次合并转发（最高 110 秒），用户在手机/电脑微信一转发立即返回上下文！",
+        "description": "阻塞挂起等待用户在微信上的下一次合并转发（最高 110 秒），用户在手机/电脑微信一转发立即解密返回上下文！",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -236,14 +300,26 @@ TOOLS_SCHEMA: list[dict[str, Any]] = [
             },
         },
     },
+    {
+        "name": "wx_delete_batch",
+        "description": "使用本机专属 Ed25519 私钥签名，安全删除云端加密存储的指定批次及附件（无本机私钥任何人无法删除）。",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "batch_ref": {
+                    "type": "string",
+                    "description": "要删除的批次编号，如 '#001' 或 '1'",
+                }
+            },
+            "required": ["batch_ref"],
+        },
+    },
 ]
 
 
 def handle_jsonrpc_message(msg: dict[str, Any], client: BridgeClient) -> dict[str, Any] | None:
     method = msg.get("method", "")
     req_id = msg.get("id")
-
-    # Notifications have no `id` and expect no response
     if req_id is None:
         return None
 
@@ -257,7 +333,7 @@ def handle_jsonrpc_message(msg: dict[str, Any], client: BridgeClient) -> dict[st
             "result": {
                 "protocolVersion": client_proto,
                 "capabilities": {"tools": {}},
-                "serverInfo": {"name": "fuckwx-mcp", "version": "0.1.0"},
+                "serverInfo": {"name": "fuckwx-mcp", "version": "0.2.0"},
             },
         }
 
@@ -265,11 +341,7 @@ def handle_jsonrpc_message(msg: dict[str, Any], client: BridgeClient) -> dict[st
         return {"jsonrpc": "2.0", "id": req_id, "result": {}}
 
     if method == "tools/list":
-        return {
-            "jsonrpc": "2.0",
-            "id": req_id,
-            "result": {"tools": TOOLS_SCHEMA},
-        }
+        return {"jsonrpc": "2.0", "id": req_id, "result": {"tools": TOOLS_SCHEMA}}
 
     if method == "tools/call":
         tool_name = params.get("name", "")
@@ -289,6 +361,8 @@ def handle_jsonrpc_message(msg: dict[str, Any], client: BridgeClient) -> dict[st
                 )
             elif tool_name == "wx_wait_next":
                 text = client.wait_next(timeout_seconds=int(args.get("timeout_seconds", 60)))
+            elif tool_name == "wx_delete_batch":
+                text = client.delete_batch(batch_ref=str(args.get("batch_ref", "")))
             else:
                 return {
                     "jsonrpc": "2.0",
@@ -298,19 +372,13 @@ def handle_jsonrpc_message(msg: dict[str, Any], client: BridgeClient) -> dict[st
             return {
                 "jsonrpc": "2.0",
                 "id": req_id,
-                "result": {
-                    "content": [{"type": "text", "text": text}],
-                    "isError": False,
-                },
+                "result": {"content": [{"type": "text", "text": text}], "isError": False},
             }
         except Exception as exc:
             return {
                 "jsonrpc": "2.0",
                 "id": req_id,
-                "result": {
-                    "content": [{"type": "text", "text": f"❌ fuckwx 拉取失败: {exc}"}],
-                    "isError": True,
-                },
+                "result": {"content": [{"type": "text", "text": f"❌ fuckwx 操作失败: {exc}"}], "isError": True},
             }
 
     return {
@@ -321,7 +389,6 @@ def handle_jsonrpc_message(msg: dict[str, Any], client: BridgeClient) -> dict[st
 
 
 def serve_stdio() -> None:
-    """Support both newline-delimited JSON-RPC (standard MCP stdio) and Content-Length framing."""
     client = BridgeClient()
     stdin_buf = sys.stdin.buffer
     stdout_buf = sys.stdout.buffer
@@ -330,7 +397,6 @@ def serve_stdio() -> None:
         first_line = stdin_buf.readline()
         if not first_line:
             break
-
         stripped = first_line.strip()
         if not stripped:
             continue
@@ -339,7 +405,6 @@ def serve_stdio() -> None:
         if stripped.lower().startswith(b"content-length:"):
             use_content_length = True
             length = int(stripped.split(b":", 1)[1].strip())
-            # Consume remaining headers until blank line
             while True:
                 hdr_line = stdin_buf.readline()
                 if not hdr_line or hdr_line.strip() == b"":

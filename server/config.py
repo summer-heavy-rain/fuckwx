@@ -37,6 +37,8 @@ class Settings:
     allowed_external_userids: set[str] = field(default_factory=set)
 
     bridge_api_token: str = ""
+    e2ee_public_key: str = ""
+    owner_sign_public_key: str = ""
     batch_merge_window_seconds: int = 20
     enable_wechat_receipt: bool = True
 
@@ -57,6 +59,8 @@ class Settings:
             allowed_open_kfids=_parse_csv_set(os.getenv("ALLOWED_OPEN_KFIDS", "")),
             allowed_external_userids=_parse_csv_set(os.getenv("ALLOWED_EXTERNAL_USERIDS", "")),
             bridge_api_token=os.getenv("BRIDGE_API_TOKEN", "").strip(),
+            e2ee_public_key=os.getenv("E2EE_PUBLIC_KEY", "").strip(),
+            owner_sign_public_key=os.getenv("OWNER_SIGN_PUBLIC_KEY", "").strip(),
             batch_merge_window_seconds=int(os.getenv("BATCH_MERGE_WINDOW_SECONDS", "20")),
             enable_wechat_receipt=os.getenv("ENABLE_WECHAT_RECEIPT", "true").lower() in ("1", "true", "yes", "on"),
             data_dir=data_dir,

@@ -53,8 +53,9 @@ def decrypt_payload(encoding_aes_key: str, encrypted_b64: str, expected_receive_
     msg_len = struct.unpack("!I", plain[16:20])[0]
     msg_bytes = plain[20 : 20 + msg_len]
     receive_id = plain[20 + msg_len :].decode("utf-8")
-    if expected_receive_id and receive_id != expected_receive_id:
-        raise ValueError(f"ReceiveId mismatch: expected {expected_receive_id}, got {receive_id}")
+    allowed_ids = {x.strip() for x in (expected_receive_id or "").split(",") if x.strip()}
+    if allowed_ids and receive_id not in allowed_ids:
+        raise ValueError(f"ReceiveId mismatch: expected {allowed_ids}, got {receive_id}")
     return msg_bytes.decode("utf-8")
 
 
