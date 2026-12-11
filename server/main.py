@@ -398,6 +398,25 @@ def create_app(settings: Settings | None = None, runtime: RelayRuntime | None = 
 
         return {"deleted": deleted["code"], "removed_media_files": removed_files}
 
+    @app.post("/api/admin/wipe-all", dependencies=[Depends(require_auth)])
+    async def api_wipe_all(
+        x_owner_timestamp: str = Header(default=""),
+        x_owner_signature: str = Header(default=""),
+    ) -> dict[str, Any]:
+        if cfg.owner_sign_public_key:
+            if not x_owner_timestamp.isdigit() or abs(time.time() - int(x_owner_timestamp)) > 60:
+                raise HTTPException(status_code=403, detail="Expired or missing X-Owner-Timestamp")
+            if not verify_action_signature(f"WIPE_ALL:{x_owner_timestamp}", x_owner_signature, cfg.owner_sign_public_key):
+                raise HTTPException(status_code=403, detail="Invalid owner Ed25519 signature")
+
+        removed_files = 0
+        for fpath in rt.media_dir.iterdir():
+            if fpath.is_file():
+                fpath.unlink(missing_ok=True)
+                removed_files += 1
+        wiped_batches = rt.store.wipe_all_data()
+        return {"status": "wiped", "wiped_batches": wiped_batches, "removed_media_files": removed_files}
+
     @app.get("/api/wait", dependencies=[Depends(require_auth)])
     async def api_wait_next(
         since_id: int | None = Query(None),

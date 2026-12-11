@@ -177,6 +177,17 @@ class InboxStore:
             row = conn.execute("SELECT * FROM batches WHERE id = ?", (batch_id,)).fetchone()
             return self._row_to_dict(row), False
 
+    def wipe_all_data(self) -> int:
+        """Delete all batches & seen message IDs and VACUUM SQLite pages."""
+        with self._connect() as conn:
+            row = conn.execute("SELECT COUNT(*) AS cnt FROM batches").fetchone()
+            count = int(row["cnt"]) if row else 0
+            conn.execute("DELETE FROM batches")
+            conn.execute("DELETE FROM seen_messages")
+        with sqlite3.connect(str(self.db_path), isolation_level=None) as raw_conn:
+            raw_conn.execute("VACUUM")
+        return count
+
     def delete_batch_by_id(self, batch_id: int) -> dict[str, Any] | None:
         with self._connect() as conn:
             row = conn.execute("SELECT * FROM batches WHERE id = ?", (batch_id,)).fetchone()

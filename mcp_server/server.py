@@ -228,6 +228,21 @@ class BridgeClient:
         res = self._request_json("DELETE", f"/api/batches/{batch_id}", extra_headers=headers)
         return f"🗑️ 已凭本机私钥签名删除云端批次 {res.get('deleted')}（同步清理云端加密附件 {res.get('removed_media_files')} 个）。"
 
+    def wipe_all_server_data(self, confirm: str) -> str:
+        if confirm != "WIPE":
+            return "⚠️ 未执行：如需远程自毁清空云服务器全部数据，请传入 confirm='WIPE'。"
+        self.server_url, self.api_token, self.master_priv, self.media_dir = _load_client_config()
+        headers: dict[str, str] = {}
+        if self.master_priv:
+            ts = str(int(time.time()))
+            headers["X-Owner-Timestamp"] = ts
+            headers["X-Owner-Signature"] = sign_action(f"WIPE_ALL:{ts}", self.master_priv)
+        res = self._request_json("POST", "/api/admin/wipe-all", extra_headers=headers)
+        return (
+            f"💥 云端数据远程自毁完成：已彻底清空并 VACUUM 覆写 {res.get('wiped_batches')} 个批次、"
+            f"物理删除 {res.get('removed_media_files')} 个加密附件。"
+        )
+
 
 TOOLS_SCHEMA: list[dict[str, Any]] = [
     {
@@ -314,6 +329,20 @@ TOOLS_SCHEMA: list[dict[str, Any]] = [
             "required": ["batch_ref"],
         },
     },
+    {
+        "name": "wx_wipe_server_data",
+        "description": "远程一键自毁清空云端服务器上的所有加密消息批次与附件（无需 SSH，仅凭本机 Ed25519 私钥签名生效；仅在用户明确要求清空/销毁云端数据时调用）。",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "confirm": {
+                    "type": "string",
+                    "description": "必须传入大写 'WIPE' 以确认执行远程清空",
+                }
+            },
+            "required": ["confirm"],
+        },
+    },
 ]
 
 
@@ -363,6 +392,8 @@ def handle_jsonrpc_message(msg: dict[str, Any], client: BridgeClient) -> dict[st
                 text = client.wait_next(timeout_seconds=int(args.get("timeout_seconds", 60)))
             elif tool_name == "wx_delete_batch":
                 text = client.delete_batch(batch_ref=str(args.get("batch_ref", "")))
+            elif tool_name == "wx_wipe_server_data":
+                text = client.wipe_all_server_data(confirm=str(args.get("confirm", "")))
             else:
                 return {
                     "jsonrpc": "2.0",

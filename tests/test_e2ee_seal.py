@@ -146,3 +146,13 @@ async def test_zero_plaintext_on_disk_and_signed_delete_guard(tmp_path: Path) ->
     )
     assert del_resp.status_code == 200
     assert not saved_files[0].exists()
+
+    # 5. Verify remote wipe-all self-destruct requires valid owner Ed25519 signature
+    assert client.post("/api/admin/wipe-all", headers=headers).status_code == 403
+    wipe_sig = sign_action(f"WIPE_ALL:{ts}", master_priv)
+    wipe_resp = client.post(
+        "/api/admin/wipe-all",
+        headers={**headers, "X-Owner-Timestamp": ts, "X-Owner-Signature": wipe_sig},
+    )
+    assert wipe_resp.status_code == 200
+    assert wipe_resp.json()["status"] == "wiped"
